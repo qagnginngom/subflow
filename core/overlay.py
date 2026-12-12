@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import time
 import tkinter as tk
 from typing import Callable, Optional
 
@@ -50,6 +51,7 @@ class SubtitleOverlay:
         self._resize_start_w = cfg.overlay_width
         self._fade_after_id: Optional[str] = None
         self._last_applied_wh: tuple[int, int] = (0, 0)
+        self._height_hold_until: float = 0.0
         self.click_through = False
 
         # Outer border frame
@@ -201,6 +203,14 @@ class SubtitleOverlay:
         self.main_lbl.configure(wraplength=wrap)
         self.win.update_idletasks()
         req_h = max(80, self.frame.winfo_reqheight() + 4)
+        prev_w, prev_h = self._last_applied_wh
+        now = time.monotonic()
+        # Anti-jitter height hysteresis: grow immediately, hold height 3s before shrinking
+        if not force and width == prev_w:
+            if req_h > prev_h:
+                self._height_hold_until = now + 3.0
+            elif req_h < prev_h and now < self._height_hold_until:
+                req_h = prev_h
         if force or (width, req_h) != self._last_applied_wh:
             self._last_applied_wh = (width, req_h)
             x = self.win.winfo_x()
@@ -251,6 +261,15 @@ class SubtitleOverlay:
     def set_badge(self, text: str, active: bool = False) -> None:
         color = "#34D399" if active else "#64748B"
         self.badge_lbl.configure(text=text, fg=color)
+
+    def set_original_live(self, original: str) -> None:
+        """Instantly update the top original-language line (~0.3s) while translation runs in parallel."""
+        if not original:
+            return
+        self.orig_lbl.configure(text=original, fg="#CBD5E1")
+        if not self.orig_lbl.winfo_ismapped():
+            self.orig_lbl.pack(fill="x", before=self.main_lbl, pady=(0, 3))
+        self._update_wrap(self.win.winfo_width())
 
     def set_subtitle(self, primary: str, secondary: str = "", is_final: bool = True) -> None:
         if self._fade_after_id:

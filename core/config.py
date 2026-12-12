@@ -29,8 +29,10 @@ class AppConfig:
     silence_threshold: float = 0.010
     silence_duration: float = 0.28
     max_segment_seconds: float = 4.8
-    partial_interval: float = 0.55
+    partial_interval: float = 0.32
     adaptive_vad: bool = True
+    # Performance mode: "auto" (GPU=Turbo YouTube-Live, CPU=Smart Lite) | "turbo" | "lite"
+    perf_mode: str = "auto"
     # API keys (optional; also falls back to environment variables)
     gemini_api_key: str = ""
     groq_api_key: str = ""

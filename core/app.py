@@ -13,6 +13,7 @@ Key Features:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
 import datetime
@@ -75,11 +76,17 @@ SOURCE_LANG_OPTIONS = [
 ]
 
 WHISPER_MODEL_OPTIONS = [
-    ("tiny", "tiny (Siêu nhẹ, nhanh nhất)"),
-    ("base", "base (Nhẹ, rất nhanh)"),
+    ("tiny", "tiny (Siêu nhẹ, nhanh nhất — hợp máy yếu)"),
+    ("base", "base (Nhẹ, rất nhanh — hợp máy trung bình)"),
     ("small", "small (Chuẩn & nhanh trên GPU — Khuyên dùng)"),
     ("medium", "medium (Rất chuẩn, nặng hơn)"),
     ("large-v3-turbo", "large-v3-turbo (Chuẩn nhất, tốn VRAM/RAM)"),
+]
+
+PERF_MODE_OPTIONS = [
+    ("auto", "⚡ Tự động (GPU = YouTube Live siêu tốc | CPU = Tiết kiệm máy yếu)"),
+    ("turbo", "🚀 YouTube Live Turbo (Chữ nhảy liên tục 0.3s — cho máy có GPU)"),
+    ("lite", "🪶 Máy yếu / Tiết kiệm CPU (Giãn nhịp để không giật video)"),
 ]
 
 MAX_UI_LOG_BLOCKS = 250
@@ -197,6 +204,8 @@ class SubFlowApp:
         self._active_app_name: str = ""
         self.worker_threads: List[threading.Thread] = []
         self.segment_buffer = SmartSegmentBuffer(max_finals=5)
+        self._trans_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="subflow_trans")
+        self._stt_ema_s: float = 0.35
         self._seq_counter = 0
         self._last_displayed_seq = -1
         self._seq_lock = threading.Lock()
@@ -740,7 +749,7 @@ class SubFlowApp:
     def _open_tuning_dialog(self) -> None:
         dlg = tk.Toplevel(self.root)
         dlg.title("⚙ Tinh chỉnh tốc độ, độ nhạy & cập nhật AI")
-        dlg.geometry("530x465")
+        dlg.geometry("540x520")
         dlg.configure(bg="#1E293B")
         dlg.transient(self.root)
         dlg.grab_set()
@@ -755,6 +764,7 @@ class SubFlowApp:
         v_partial = tk.DoubleVar(value=self.cfg.partial_interval)
         v_maxsec = tk.DoubleVar(value=self.cfg.max_segment_seconds)
         v_adapt = tk.BooleanVar(value=self.cfg.adaptive_vad)
+        v_perf = tk.StringVar(value=self._label_for(PERF_MODE_OPTIONS, self.cfg.perf_mode))
         v_gmodel = tk.StringVar(value=self.cfg.gemini_model)
 
         def apply_preset(sil: float, part: float, maxs: float):
@@ -764,13 +774,21 @@ class SubFlowApp:
 
         prow = ttk.Frame(pad, style="Card.TFrame")
         prow.pack(fill="x", pady=(6, 10))
-        ttk.Button(prow, text="⚡ Siêu nhanh (Live)", style="Secondary.TButton", command=lambda: apply_preset(0.22, 0.45, 4.0)).pack(side="left", padx=(0, 6))
-        ttk.Button(prow, text="⚖ Cân bằng (Khuyên dùng)", style="Secondary.TButton", command=lambda: apply_preset(0.28, 0.55, 4.8)).pack(side="left", padx=(0, 6))
-        ttk.Button(prow, text="🎯 Siêu chuẩn", style="Secondary.TButton", command=lambda: apply_preset(0.45, 0.85, 6.5)).pack(side="left")
+        ttk.Button(prow, text="⚡ YouTube Live (0.3s)", style="Secondary.TButton", command=lambda: apply_preset(0.25, 0.32, 4.5)).pack(side="left", padx=(0, 6))
+        ttk.Button(prow, text="⚖ Cân bằng", style="Secondary.TButton", command=lambda: apply_preset(0.30, 0.55, 5.0)).pack(side="left", padx=(0, 6))
+        ttk.Button(prow, text="🪶 Máy yếu (Nhẹ CPU)", style="Secondary.TButton", command=lambda: apply_preset(0.40, 1.15, 5.5)).pack(side="left")
+
+        ttk.Label(pad, text="Chế độ hiệu năng (GPU / Máy yếu):", style="Muted.TLabel").pack(anchor="w", pady=(2, 2))
+        ttk.Combobox(
+            pad,
+            textvariable=v_perf,
+            values=[x[1] for x in PERF_MODE_OPTIONS],
+            state="readonly",
+        ).pack(fill="x", pady=(0, 4))
 
         sliders = [
             ("Thời gian nghỉ để cắt câu (giây — nhỏ = nhanh hơn):", v_sil, 0.15, 1.0, 0.02),
-            ("Nhịp cập nhật chữ đang nói (giây — nhỏ = bám sát hơn):", v_partial, 0.35, 1.5, 0.05),
+            ("Nhịp cập nhật chữ đang nói (giây — nhỏ = bám sát kiểu YouTube):", v_partial, 0.25, 1.5, 0.05),
             ("Độ dài câu tối đa trước khi tự tách theo nhịp thở (giây):", v_maxsec, 2.5, 8.0, 0.2),
             ("Ngưỡng âm lượng bắt giọng cơ sở:", v_thresh, 0.003, 0.040, 0.002),
         ]
@@ -813,6 +831,7 @@ class SubFlowApp:
             self.cfg.partial_interval = float(v_partial.get())
             self.cfg.max_segment_seconds = float(v_maxsec.get())
             self.cfg.adaptive_vad = bool(v_adapt.get())
+            self.cfg.perf_mode = self._key_for(PERF_MODE_OPTIONS, v_perf.get())
             self.cfg.auto_update_enabled = bool(v_autoupd.get())
             if v_gmodel.get().strip():
                 self.cfg.gemini_model = v_gmodel.get().strip()
@@ -1021,7 +1040,7 @@ class SubFlowApp:
             max_speech_duration=self.cfg.max_segment_seconds,
             adaptive=self.cfg.adaptive_vad,
         )
-        warmed_model_key: tuple[str, str] = ("", "")
+        warmed_model_key: tuple[str, str, str] = ("", "", "")
 
         while not self.stop_event.is_set():
             is_local = self.cfg.engine in ("hybrid", "offline")
@@ -1029,13 +1048,13 @@ class SubFlowApp:
 
             # Dynamically pre-warm local Whisper whenever Hybrid/Offline is active or model changes
             if is_local:
-                cur_key = (self.cfg.whisper_model, self.cfg.whisper_device)
+                cur_key = (self.cfg.whisper_model, self.cfg.whisper_device, self.cfg.source_lang)
                 if warmed_model_key != cur_key:
                     try:
                         self.root.after(0, lambda m=self.cfg.whisper_model: self.overlay.set_subtitle(f"Đang tải model Whisper ({m})..."))
-                        self.local_engine._ensure_model(self.cfg.whisper_model, self.cfg.whisper_device)
+                        self.local_engine._ensure_model(self.cfg.whisper_model, self.cfg.whisper_device, self.cfg.source_lang)
                         warmed_model_key = cur_key
-                        dev_label = "GPU CUDA" if self.local_engine.active_device == "cuda" else "CPU"
+                        dev_label = "GPU CUDA" if self.local_engine.active_device == "cuda" else "CPU Lite"
                         self.root.after(0, lambda a=app_name, d=dev_label: self.overlay.set_badge(f"● Đang nghe: {a} ({d})", active=True))
                         self.root.after(0, lambda a=app_name: self.overlay.set_subtitle(f"Đang lắng nghe âm thanh từ {a}..."))
                     except Exception as exc:
@@ -1071,7 +1090,22 @@ class SubFlowApp:
                 continue
 
             if is_local:
-                emitted = segmenter.feed_streaming(chunk, partial_interval=self.cfg.partial_interval)
+                # Dynamic adaptive partial pacing:
+                # - GPU CUDA / Turbo: 0.32s YouTube-Live instant word streaming!
+                # - CPU-only / Lite mode: auto-paces partial_interval based on real STT speed so weak CPUs never lag!
+                is_lite = (self.cfg.perf_mode == "lite") or (
+                    self.cfg.perf_mode == "auto" and self.local_engine.active_device == "cpu"
+                )
+                if is_lite:
+                    if self._stt_ema_s > 1.35:
+                        # Very weak CPU: skip partials completely so video stays 100% smooth
+                        eff_partial = 999.0
+                    else:
+                        eff_partial = max(1.05, min(2.0, self._stt_ema_s * 1.65))
+                else:
+                    eff_partial = self.cfg.partial_interval
+
+                emitted = segmenter.feed_streaming(chunk, partial_interval=eff_partial)
                 if not emitted:
                     continue
                 segment, is_final = emitted
@@ -1090,6 +1124,19 @@ class SubFlowApp:
             self._seq_counter += 1
             self.segment_buffer.put(self._seq_counter, tail, True)
 
+    def _publish_result(self, seq_id: int, res: SubtitleResult, is_final: bool, seg_dur_s: float) -> None:
+        with self._seq_lock:
+            if is_final or seq_id > self._last_displayed_seq:
+                is_newest = seq_id >= self._last_displayed_seq
+                if is_newest:
+                    self._last_displayed_seq = seq_id
+                self.root.after(
+                    0,
+                    lambda r=res, f=is_final, nw=is_newest, dur=seg_dur_s: self._display_result(
+                        r, is_final=f, update_overlay=nw, seg_dur_s=dur
+                    ),
+                )
+
     def _inference_loop(self) -> None:
         while not self.stop_event.is_set():
             item = self.segment_buffer.get(timeout=0.12)
@@ -1097,30 +1144,45 @@ class SubFlowApp:
                 continue
             seq_id, segment, is_final = item
             app_name = self._active_app_name or "Ứng dụng"
+            seg_dur_s = len(segment) / 32000.0
 
             try:
                 engine = self._get_engine()
                 if isinstance(engine, LocalWhisperEngine):
-                    res = engine.process(segment, self.cfg, is_final=is_final)
+                    # Stage 1: Instant Whisper STT (zero network wait!)
+                    stt_res = engine.transcribe_only(segment, self.cfg, is_final=is_final)
+                    if not stt_res:
+                        continue
+                    self._stt_ema_s = 0.7 * self._stt_ema_s + 0.3 * stt_res.latency_s
+
+                    # If no network translation needed, publish immediately!
+                    if self.cfg.engine == "offline" or self.cfg.output_mode == "original":
+                        self._publish_result(seq_id, stt_res, is_final, seg_dur_s)
+                        continue
+
+                    # YouTube-Live Stage-1 instant feedback: in bilingual modes, show spoken words IMMEDIATELY (~0.3s)
+                    # while Stage 2 translates in parallel on a separate thread!
+                    if self.cfg.output_mode in ("bilingual_vi", "bilingual_en") and stt_res.original:
+                        with self._seq_lock:
+                            if seq_id >= self._last_displayed_seq:
+                                self.root.after(0, lambda txt=stt_res.original: self.overlay.set_original_live(txt))
+
+                    # Stage 2: Non-blocking async translation so GPU/CPU Whisper NEVER stalls on HTTP!
+                    cfg_snapshot = self.cfg
+                    def _run_stage2(s_id=seq_id, s_res=stt_res, fin=is_final, dur=seg_dur_s, eng=engine, cfg_s=cfg_snapshot):
+                        try:
+                            full_res = eng.translate_result(s_res, cfg_s, is_final=fin)
+                            self._publish_result(s_id, full_res, fin, dur)
+                        except Exception:
+                            self._publish_result(s_id, s_res, fin, dur)
+
+                    self._trans_executor.submit(_run_stage2)
                 else:
                     self.root.after(0, lambda a=app_name: self.overlay.set_badge(f"● Đang dịch ({a})...", active=True))
                     res = engine.process(segment, self.cfg)
                     self.root.after(0, lambda a=app_name: self.overlay.set_badge(f"● Đang nghe: {a}", active=True))
-
-                if res:
-                    seg_dur_s = len(segment) / 32000.0
-                    with self._seq_lock:
-                        # Finals ALWAYS get logged/narrated; partials only update overlay if newer than latest displayed
-                        if is_final or seq_id > self._last_displayed_seq:
-                            is_newest = seq_id >= self._last_displayed_seq
-                            if is_newest:
-                                self._last_displayed_seq = seq_id
-                            self.root.after(
-                                0,
-                                lambda r=res, f=is_final, nw=is_newest, dur=seg_dur_s: self._display_result(
-                                    r, is_final=f, update_overlay=nw, seg_dur_s=dur
-                                ),
-                            )
+                    if res:
+                        self._publish_result(seq_id, res, is_final, seg_dur_s)
             except Exception as exc:
                 err_short = str(exc).splitlines()[0][:120]
                 self._schedule_status(f"Lỗi xử lý phụ đề: {err_short}")
@@ -1248,6 +1310,7 @@ class SubFlowApp:
         self.stop_capture()
         self.hotkeys.stop()
         self.tts_player.stop()
+        self._trans_executor.shutdown(wait=False, cancel_futures=True)
         save_config(self.cfg)
         self.root.destroy()
 

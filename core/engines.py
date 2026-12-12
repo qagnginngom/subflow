@@ -507,7 +507,8 @@ class AudioSegmenter:
             return None
 
         partial_bytes = int(partial_interval * self.bytes_per_sec)
-        min_partial_bytes = int(0.60 * self.bytes_per_sec)
+        # Allow first live word to appear as soon as 0.35s of speech is buffered (YouTube Live feel!)
+        min_partial_bytes = int(min(0.35, max(0.28, partial_interval)) * self.bytes_per_sec)
         if self._bytes_since_partial >= partial_bytes and len(self._speech_buf) >= min_partial_bytes:
             self._bytes_since_partial = 0
             return (bytes(self._speech_buf), False)
@@ -592,9 +593,20 @@ class LocalWhisperEngine(BaseSubtitleEngine):
             except Exception:
                 pass
 
-    def _ensure_model(self, model_size: str, pref_device: str):
+    def _resolve_model_name(self, model_size: str, source_lang: str, is_cpu: bool) -> str:
+        """
+        On CPU-only (weak/mid) PCs, use specialized English-only `.en` models when source_lang == 'en'
+        — they are ~35% faster and more accurate than multilingual tiny/base/small on CPU.
+        """
+        if is_cpu and source_lang == "en" and model_size in ("tiny", "base", "small"):
+            return f"{model_size}.en"
+        return model_size
+
+    def _ensure_model(self, model_size: str, pref_device: str, source_lang: str = "auto"):
         with self._lock:
-            key = (model_size, pref_device)
+            want_cpu = (pref_device == "cpu")
+            eff_name = self._resolve_model_name(model_size, source_lang, is_cpu=want_cpu)
+            key = (eff_name, pref_device)
             if self._model is not None and self._loaded_key == key:
                 return self._model
 
@@ -615,7 +627,7 @@ class LocalWhisperEngine(BaseSubtitleEngine):
                     dummy = np.zeros(3200, dtype=np.float32)
                     list(m.transcribe(dummy, beam_size=1, without_timestamps=True)[0])
                     self._model = m
-                    self._loaded_key = key
+                    self._loaded_key = (model_size, pref_device)
                     self.active_device = "cuda"
                     self._emit_status(f"Sẵn sàng — Whisper {model_size} (GPU CUDA siêu tốc)")
                     return self._model
@@ -623,12 +635,17 @@ class LocalWhisperEngine(BaseSubtitleEngine):
                     if pref_device == "cuda":
                         raise
 
-            cpu_threads = max(2, min(6, (os.cpu_count() or 4) // 2))
-            m = WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=cpu_threads)
+            # CPU fallback (weak/mid-range PC): use specialized `.en` if English, and cap threads so video stays smooth
+            cpu_model = self._resolve_model_name(model_size, source_lang, is_cpu=True)
+            cpu_key = (cpu_model, pref_device)
+            if self._model is not None and self._loaded_key == cpu_key:
+                return self._model
+            cpu_threads = max(2, min(4, (os.cpu_count() or 4) // 2))
+            m = WhisperModel(cpu_model, device="cpu", compute_type="int8", cpu_threads=cpu_threads)
             self._model = m
-            self._loaded_key = key
+            self._loaded_key = cpu_key
             self.active_device = "cpu"
-            self._emit_status(f"Sẵn sàng — Whisper {model_size} (CPU int8)")
+            self._emit_status(f"Sẵn sàng — Whisper {cpu_model} (CPU Lite — tiết kiệm tài nguyên)")
             return self._model
 
     @staticmethod
@@ -648,12 +665,16 @@ class LocalWhisperEngine(BaseSubtitleEngine):
                 parts.append(txt)
         return " ".join(parts).strip()
 
-    def process(self, pcm_bytes: bytes, cfg: AppConfig, is_final: bool = True) -> Optional[SubtitleResult]:
+    def transcribe_only(self, pcm_bytes: bytes, cfg: AppConfig, is_final: bool = True) -> Optional[SubtitleResult]:
+        """
+        Stage 1 (Instant STT — zero network wait!):
+        Runs Whisper on GPU/CPU and returns original spoken text immediately so the overlay
+        can display live words like YouTube Live while Stage 2 translates in parallel.
+        """
         t0 = time.perf_counter()
-        model = self._ensure_model(cfg.whisper_model, cfg.whisper_device)
+        model = self._ensure_model(cfg.whisper_model, cfg.whisper_device, cfg.source_lang)
         audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) * (1.0 / 32768.0)
 
-        # In auto-detect mode, reuse confident detected language on short partials so KO/JA/ZH/TH don't flip-flop
         if cfg.source_lang != "auto":
             lang_arg = cfg.source_lang
             if self._prompt_lang and self._prompt_lang != lang_arg:
@@ -664,8 +685,12 @@ class LocalWhisperEngine(BaseSubtitleEngine):
 
         is_offline_only = cfg.engine == "offline"
         is_cjk_or_asian = (lang_arg or self._auto_locked_lang) in ("ko", "ja", "zh", "th")
-        # Slightly deeper beam on finals for KO/JA/ZH/TH improves accuracy noticeably
-        beam = (3 if is_cjk_or_asian else 2) if is_final else 1
+        # On CPU-lite mode keep beam=1 for speed; on GPU CUDA use beam=3 for KO/JA/ZH/TH finals
+        if self.active_device == "cpu" or cfg.perf_mode == "lite":
+            beam = 1
+        else:
+            beam = (3 if is_cjk_or_asian else 2) if is_final else 1
+
         prompt = self._prev_prompt if (self._prev_prompt and (not lang_arg or self._prompt_lang == lang_arg)) else None
 
         transcribe_kwargs = {
@@ -720,71 +745,78 @@ class LocalWhisperEngine(BaseSubtitleEngine):
             self._prompt_lang = lang_arg
 
         f0_hz, spk_role = estimate_speaker_role(pcm_bytes) if is_final else (0.0, "")
+        if is_final:
+            self._prev_prompt = (f"{self._prev_prompt} {original}").strip()[-160:]
 
-        # Fast-path: if partial recognized exact same text & output_mode as previous partial, skip network call
+        # Offline native Whisper->English if needed
+        translated = original
+        if is_offline_only:
+            if cfg.output_mode in ("en", "bilingual_en") and detected != "en":
+                segs_en, _ = model.transcribe(audio, task="translate", **transcribe_kwargs)
+                translated = self._collect_valid_segments(segs_en) or original
+            elif cfg.output_mode in ("vi", "bilingual_vi") and detected != "vi":
+                translated = f"[Offline] {original}"
+
+        return SubtitleResult(
+            original=original,
+            translated=translated,
+            detected_lang=detected,
+            latency_s=time.perf_counter() - t0,
+            speaker_role=spk_role,
+            speaker_pitch_hz=f0_hz,
+        )
+
+    def translate_result(self, stt_res: SubtitleResult, cfg: AppConfig, is_final: bool = True) -> SubtitleResult:
+        """
+        Stage 2 (Async Translation):
+        Translates `stt_res.original` into Vietnamese/English without blocking the GPU STT loop.
+        """
+        t0 = time.perf_counter()
+        if cfg.engine == "offline" or cfg.output_mode == "original":
+            return stt_res
+
+        original = stt_res.original
+        detected = stt_res.detected_lang or ("" if cfg.source_lang == "auto" else cfg.source_lang)
+
         if not is_final:
             pkey = (original, cfg.output_mode)
             if pkey == self._last_partial_key and self._last_partial_res is not None:
                 return SubtitleResult(
-                    original=self._last_partial_res.original,
+                    original=original,
                     translated=self._last_partial_res.translated,
                     detected_lang=detected,
-                    latency_s=time.perf_counter() - t0,
+                    latency_s=stt_res.latency_s,
+                    speaker_role=stt_res.speaker_role,
+                    speaker_pitch_hz=stt_res.speaker_pitch_hz,
                 )
 
-        if is_final:
-            self._prev_prompt = (f"{self._prev_prompt} {original}").strip()[-160:]
-
-        if cfg.output_mode == "original":
-            res = SubtitleResult(
-                original=original,
-                translated=original,
-                detected_lang=detected,
-                latency_s=time.perf_counter() - t0,
-                speaker_role=spk_role,
-                speaker_pitch_hz=f0_hz,
-            )
-        elif cfg.output_mode in ("en", "bilingual_en"):
-            if detected == "en":
-                translated = original
-            elif is_offline_only:
-                segs_en, _ = model.transcribe(audio, task="translate", **transcribe_kwargs)
-                translated = self._collect_valid_segments(segs_en) or original
-            else:
-                translated = translate_google_free(original, target_lang="en", source_lang=detected or "auto")
-            res = SubtitleResult(
-                original=original,
-                translated=translated,
-                detected_lang=detected,
-                latency_s=time.perf_counter() - t0,
-                speaker_role=spk_role,
-                speaker_pitch_hz=f0_hz,
-            )
+        if cfg.output_mode in ("en", "bilingual_en"):
+            translated = original if detected == "en" else translate_google_free(original, target_lang="en", source_lang=detected or "auto")
         else:
-            # Vietnamese output ("vi" or "bilingual_vi")
-            if detected == "vi":
-                translated = original
-            elif is_offline_only:
-                translated = f"[Offline] {original}"
-            else:
-                translated = translate_google_free(original, target_lang="vi", source_lang=detected or "auto")
-            res = SubtitleResult(
-                original=original,
-                translated=translated,
-                detected_lang=detected,
-                latency_s=time.perf_counter() - t0,
-                speaker_role=spk_role,
-                speaker_pitch_hz=f0_hz,
-            )
+            translated = original if detected == "vi" else translate_google_free(original, target_lang="vi", source_lang=detected or "auto")
 
+        out = SubtitleResult(
+            original=original,
+            translated=translated,
+            detected_lang=detected,
+            latency_s=stt_res.latency_s + (time.perf_counter() - t0),
+            speaker_role=stt_res.speaker_role,
+            speaker_pitch_hz=stt_res.speaker_pitch_hz,
+        )
         if not is_final:
             self._last_partial_key = (original, cfg.output_mode)
-            self._last_partial_res = res
+            self._last_partial_res = out
         else:
             self._last_partial_key = ("", "")
             self._last_partial_res = None
+        return out
 
-        return res
+    def process(self, pcm_bytes: bytes, cfg: AppConfig, is_final: bool = True) -> Optional[SubtitleResult]:
+        """Combined single-call helper (used by benchmarks and simple callers)."""
+        stt_res = self.transcribe_only(pcm_bytes, cfg, is_final=is_final)
+        if stt_res is None:
+            return None
+        return self.translate_result(stt_res, cfg, is_final=is_final)
 
 
 class GeminiSubtitleEngine(BaseSubtitleEngine):
