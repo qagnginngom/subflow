@@ -51,9 +51,11 @@ class AppConfig:
     tts_voice: str = "auto-movie-vi"
     tts_rate: str = "+15%"
     tts_volume: int = 90
-    # Automatic background AI core & model updates
+    # Automatic background AI core & GitHub hot-patch updates
     auto_update_enabled: bool = True
     last_update_check: float = 0.0
+    github_repo: str = "qagnginngom/subflow"
+    installed_commit: str = ""
 
     def get_gemini_key(self) -> str:
         return self.gemini_api_key.strip() or os.environ.get("GEMINI_API_KEY", "").strip()

@@ -1,20 +1,31 @@
 """
-Background Self-Updater for SubFlow.
-Automatically keeps AI libraries (faster-whisper, ctranslate2, edge-tts, google-genai, groq, openai)
-and the active low-latency Gemini model up-to-date without requiring manual intervention.
+Game-Style Hot-Patch Auto-Updater & AI Core Maintainer for SubFlow.
+  1. On every startup, silently checks GitHub (`qagnginngom/subflow` main branch) in ~0.2s.
+  2. If any source file changed on GitHub, downloads the ~80KB archive, compares bytes,
+     and atomically patches ONLY changed files while preserving `core/config.json` 100%.
+  3. If `requirements.txt` changed, installs new packages silently in background.
+  4. Notifies UI so the user can restart into the new version in 1 click!
+  5. Every 7 days, also upgrades core AI libraries & discovers the newest fast Gemini model.
 """
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import subprocess
 import sys
 import threading
 import time
-from typing import Callable, Optional
+import zipfile
+from pathlib import Path
+from typing import Callable, List, Optional
 
-from config import AppConfig, save_config
+import requests
+
+from config import APP_DIR, AppConfig, save_config
+
+ROOT_DIR = APP_DIR.parent
 
 CORE_PACKAGES = [
     "faster-whisper",
@@ -25,7 +36,168 @@ CORE_PACKAGES = [
     "openai",
 ]
 
-UPDATE_INTERVAL_SECONDS = 7 * 24 * 3600  # Auto-check once every 7 days
+UPDATE_INTERVAL_SECONDS = 7 * 24 * 3600  # AI pip package upgrade check every 7 days
+
+# Files/prefixes that are strictly protected and NEVER overwritten by auto-patch
+_PROTECTED_REL_PATHS = {
+    "core/config.json",
+    "config.json",
+}
+
+_ALLOWED_ROOT_FILES = {
+    "Install_SubFlow.bat",
+    "run_subflow.bat",
+    "README.md",
+    "requirements.txt",
+    "LICENSE",
+    ".gitignore",
+}
+
+
+def _find_python_exe() -> str:
+    py_exe = sys.executable
+    if py_exe.lower().endswith("pythonw.exe"):
+        candidate = py_exe[:-11] + "python.exe"
+        if os.path.exists(candidate):
+            return candidate
+    return py_exe
+
+
+def _safe_atomic_write(dest: Path, data: bytes) -> bool:
+    """Write `data` to `dest` only if content differs. Returns True if file was updated."""
+    try:
+        if dest.exists() and dest.read_bytes() == data:
+            return False
+    except Exception:
+        pass
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".patch.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+        return True
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+        return False
+
+
+def check_and_apply_github_patch(
+    cfg: AppConfig,
+    status_cb: Optional[Callable[[str], None]] = None,
+    on_patched_cb: Optional[Callable[[str, str, List[str]], None]] = None,
+    force: bool = False,
+) -> None:
+    """
+    Game-style background hot-patcher:
+    Checks latest commit on `cfg.github_repo` (main branch), downloads & applies changed files
+    atomically without touching `core/config.json`, then invokes `on_patched_cb(short_sha, commit_msg, updated_files)`.
+    """
+    if not force and not cfg.auto_update_enabled:
+        return
+    repo = (cfg.github_repo or "qagnginngom/subflow").strip()
+    if not repo or "/" not in repo:
+        return
+
+    def _worker() -> None:
+        headers = {"User-Agent": "SubFlow-AutoPatcher/2.0", "Accept": "application/vnd.github+json"}
+        try:
+            if force and status_cb:
+                status_cb("🔄 Đang kiểm tra bản cập nhật mới từ GitHub...")
+
+            api_url = f"https://api.github.com/repos/{repo}/commits/main"
+            resp = requests.get(api_url, headers=headers, timeout=6)
+            if resp.status_code != 200:
+                if force and status_cb:
+                    status_cb(f"⚠ Không thể kiểm tra GitHub (HTTP {resp.status_code}).")
+                return
+
+            info = resp.json()
+            remote_sha = str(info.get("sha", "")).strip()
+            commit_msg = str((info.get("commit") or {}).get("message", "")).strip().splitlines()[0]
+            if not remote_sha:
+                return
+
+            if not force and cfg.installed_commit == remote_sha:
+                return
+
+            if force and cfg.installed_commit == remote_sha:
+                if status_cb:
+                    status_cb(f"✅ Bạn đang dùng phiên bản mới nhất ({remote_sha[:7]}).")
+                return
+
+            # Download the tiny main branch archive (~80 KB)
+            if status_cb:
+                status_cb(f"⬇ Đang tải bản vá mới ({remote_sha[:7]})...")
+            zip_url = f"https://github.com/{repo}/archive/refs/heads/main.zip"
+            zresp = requests.get(zip_url, headers=headers, timeout=15)
+            if zresp.status_code != 200:
+                if force and status_cb:
+                    status_cb("⚠ Lỗi tải gói cập nhật từ GitHub.")
+                return
+
+            updated_files: List[str] = []
+            req_changed = False
+
+            with zipfile.ZipFile(io.BytesIO(zresp.content)) as zf:
+                for member in zf.infolist():
+                    if member.is_dir():
+                        continue
+                    # Strip top-level "subflow-main/" prefix
+                    parts = member.filename.split("/", 1)
+                    if len(parts) < 2 or not parts[1]:
+                        continue
+                    rel = parts[1].replace("\\", "/")
+                    rel_lower = rel.lower()
+
+                    if rel_lower in _PROTECTED_REL_PATHS or "__pycache__" in rel_lower or rel_lower.endswith(".pyc"):
+                        continue
+
+                    # Allow updating files in core/ or whitelisted root files
+                    is_core = rel.startswith("core/") and rel.count("/") == 1
+                    is_root = rel in _ALLOWED_ROOT_FILES
+                    if not (is_core or is_root):
+                        continue
+
+                    data = zf.read(member)
+                    target_path = ROOT_DIR / rel
+                    if _safe_atomic_write(target_path, data):
+                        updated_files.append(rel)
+                        if rel == "requirements.txt":
+                            req_changed = True
+
+            # Install any newly added requirements silently
+            if req_changed and (ROOT_DIR / "requirements.txt").exists():
+                if status_cb:
+                    status_cb("📦 Đang cài đặt thêm thư viện mới của bản cập nhật...")
+                try:
+                    subprocess.run(
+                        [_find_python_exe(), "-m", "pip", "install", "--quiet", "-r", str(ROOT_DIR / "requirements.txt")],
+                        capture_output=True,
+                        timeout=120,
+                        creationflags=0x08000000 if sys.platform == "win32" else 0,
+                    )
+                except Exception:
+                    pass
+
+            cfg.installed_commit = remote_sha
+            save_config(cfg)
+
+            if updated_files:
+                if status_cb:
+                    status_cb(f"✨ Đã cập nhật {len(updated_files)} tệp lên bản {remote_sha[:7]} — Nhấn Khởi động lại để áp dụng!")
+                if on_patched_cb:
+                    on_patched_cb(remote_sha[:7], commit_msg, updated_files)
+            elif force and status_cb:
+                status_cb(f"✅ Tất cả các tệp đã ở phiên bản mới nhất ({remote_sha[:7]}).")
+        except Exception as exc:
+            if force and status_cb:
+                status_cb(f"⚠ Lỗi kiểm tra cập nhật: {str(exc)[:80]}")
+
+    threading.Thread(target=_worker, daemon=True, name="subflow_hotpatch").start()
 
 
 def discover_best_gemini_model(api_key: str) -> Optional[str]:
@@ -50,7 +222,6 @@ def discover_best_gemini_model(api_key: str) -> Optional[str]:
             major = int(match.group(1))
             minor = int(match.group(2) or 0)
             is_lite = 1 if match.group(3) else 0
-            # Prioritize flash-lite first for ~1s live subtitle response; within tier pick newest version
             candidates.append((is_lite, (major, minor), name))
 
         if not candidates:
@@ -69,12 +240,7 @@ def upgrade_core_packages(progress_cb: Optional[Callable[[str], None]] = None) -
             progress_cb(msg)
 
     try:
-        py_exe = sys.executable
-        if py_exe.lower().endswith("pythonw.exe"):
-            candidate = py_exe[:-11] + "python.exe"
-            if os.path.exists(candidate):
-                py_exe = candidate
-
+        py_exe = _find_python_exe()
         log("Đang kiểm tra & nâng cấp thư viện AI (Whisper, Edge-TTS, Gemini, Groq)...")
         proc = subprocess.run(
             [py_exe, "-m", "pip", "install", "--upgrade", "--quiet", *CORE_PACKAGES],

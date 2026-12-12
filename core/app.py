@@ -42,7 +42,7 @@ from engines import (
 )
 from overlay import SubtitleOverlay
 from tts_player import LiveVoiceoverPlayer, TTS_RATE_OPTIONS, TTS_VOICE_OPTIONS
-from updater import run_auto_update_if_due
+from updater import check_and_apply_github_patch, run_auto_update_if_due
 
 
 ENGINE_OPTIONS = [
@@ -250,8 +250,17 @@ class SubFlowApp:
         if self.cfg.hotkeys_enabled:
             self.hotkeys.start()
 
-        # Silently check & upgrade AI core / newest Gemini model every 7 days in background
-        self.root.after(4000, lambda: run_auto_update_if_due(self.cfg, status_cb=self._schedule_status, force=False))
+        # Game-style hot-patch check on every launch (~0.2s in background) + 7-day AI core upgrade
+        self.root.after(
+            1500,
+            lambda: check_and_apply_github_patch(
+                self.cfg,
+                status_cb=self._schedule_status,
+                on_patched_cb=self._on_patch_applied,
+                force=False,
+            ),
+        )
+        self.root.after(5000, lambda: run_auto_update_if_due(self.cfg, status_cb=self._schedule_status, force=False))
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -336,6 +345,25 @@ class SubFlowApp:
             text="Tách âm thanh riêng từng ứng dụng • Đổi app tức thì • Phím tắt: Alt+R (Chạy/Dừng) | Alt+S (Ẩn/Hiện) | Alt+L (Xuyên chuột)",
             style="Subtitle.TLabel",
         ).pack(anchor="w", pady=(2, 0))
+
+        # Hidden-by-default hot-patch banner (shown automatically when a new GitHub patch is downloaded!)
+        self.update_banner = tk.Frame(container, bg="#064E3B", padx=12, pady=7)
+        self.update_banner_lbl = tk.Label(
+            self.update_banner,
+            text="",
+            bg="#064E3B",
+            fg="#ECFDF5",
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        )
+        self.update_banner_lbl.pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            self.update_banner,
+            text="🔄 Khởi động lại ngay",
+            style="Accent.TButton",
+            command=self._restart_app,
+        ).pack(side="right", padx=(8, 0))
+        self._header_frame = hdr
 
         # --- Card 1: Target Application ---
         app_card = ttk.Frame(container, style="Card.TFrame", padding=11)
@@ -632,6 +660,33 @@ class SubFlowApp:
         runner = str(pyw) if pyw.exists() else str(py_exe)
         subprocess.Popen([runner, str(inst)], cwd=str(inst.parent))
 
+    def _on_patch_applied(self, short_sha: str, commit_msg: str, updated_files: list[str]) -> None:
+        short_msg = (commit_msg[:62] + "…") if len(commit_msg) > 63 else commit_msg
+        text = f"✨ Đã tải xong bản cập nhật mới ({short_sha} — {len(updated_files)} tệp): {short_msg}"
+
+        def _show_banner():
+            self.update_banner_lbl.configure(text=text)
+            if not self.update_banner.winfo_ismapped():
+                self.update_banner.pack(fill="x", after=self._header_frame, pady=(0, 9))
+
+        self.root.after(0, _show_banner)
+
+    def _restart_app(self) -> None:
+        import subprocess
+        import sys
+
+        py_exe = Path(sys.executable)
+        pyw = py_exe.with_name("pythonw.exe")
+        runner = str(pyw) if pyw.exists() else str(py_exe)
+        app_script = Path(__file__).resolve()
+        self.stop_capture()
+        self.hotkeys.stop()
+        self.tts_player.stop()
+        self._trans_executor.shutdown(wait=False, cancel_futures=True)
+        save_config(self.cfg)
+        subprocess.Popen([runner, str(app_script)], cwd=str(app_script.parent))
+        self.root.destroy()
+
     def refresh_apps(self) -> None:
         prev_pid, prev_name = self._selected_target() if self.apps else (-1, "")
         try:
@@ -841,12 +896,18 @@ class SubFlowApp:
 
         def update_now():
             dlg.destroy()
-            self.status_var.set("🔄 Đang kiểm tra & cập nhật lõi AI mới nhất trong nền...")
+            self.status_var.set("🔄 Đang kiểm tra bản vá mới từ GitHub & lõi AI...")
+            check_and_apply_github_patch(
+                self.cfg,
+                status_cb=self._schedule_status,
+                on_patched_cb=self._on_patch_applied,
+                force=True,
+            )
             run_auto_update_if_due(self.cfg, status_cb=self._schedule_status, force=True)
 
         bf = ttk.Frame(pad, style="Card.TFrame")
         bf.pack(fill="x", pady=(12, 0))
-        ttk.Button(bf, text="🔄 Cập nhật lõi AI ngay", style="Secondary.TButton", command=update_now).pack(side="left")
+        ttk.Button(bf, text="🔄 Kiểm tra cập nhật ngay", style="Secondary.TButton", command=update_now).pack(side="left")
         ttk.Button(bf, text="Lưu & Áp dụng ngay", style="Accent.TButton", command=save_tuning).pack(side="right")
         ttk.Button(bf, text="Hủy", style="Secondary.TButton", command=dlg.destroy).pack(side="right", padx=(0, 8))
 
