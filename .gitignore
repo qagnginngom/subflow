@@ -1,0 +1,19 @@
+# Personal config & API keys (NEVER commit!)
+**/config.json
+config.json
+*.json.tmp
+
+# Python cache & environments
+**/__pycache__/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Logs, temp & exported subtitles
+*.log
+*.tmp
+*.srt
+subflow_*.txt
+*.zip
