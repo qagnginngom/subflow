@@ -652,13 +652,14 @@ class LocalWhisperEngine(BaseSubtitleEngine):
     def _collect_valid_segments(segments) -> str:
         parts = []
         for s in segments:
-            # Reject high-probability non-speech / gibberish hallucinations
+            # Reject only very high-confidence non-speech / looping gibberish;
+            # keep threshold gentle (-1.15) so soft Japanese/Korean anime & drama voices aren't dropped!
             no_speech = getattr(s, "no_speech_prob", 0.0) or 0.0
             logprob = getattr(s, "avg_logprob", 0.0) or 0.0
             comp = getattr(s, "compression_ratio", 1.0) or 1.0
-            if no_speech > 0.72 and logprob < -0.85:
+            if no_speech > 0.82 and logprob < -1.15:
                 continue
-            if comp > 2.45:
+            if comp > 2.6:
                 continue
             txt = s.text.strip()
             if txt:
@@ -691,23 +692,34 @@ class LocalWhisperEngine(BaseSubtitleEngine):
         else:
             beam = (3 if is_cjk_or_asian else 2) if is_final else 1
 
-        prompt = self._prev_prompt if (self._prev_prompt and (not lang_arg or self._prompt_lang == lang_arg)) else None
+        _LANG_SEED_PROMPTS = {
+            "ja": "こんにちは。日本語の字幕です。",
+            "ko": "안녕하세요. 한국어 자막입니다.",
+            "zh": "你好，这是中文字幕。",
+        }
+        if self._prev_prompt and (not lang_arg or self._prompt_lang == lang_arg):
+            prompt = self._prev_prompt
+        else:
+            prompt = _LANG_SEED_PROMPTS.get(lang_arg or "", None)
 
+        # IMPORTANT: Do NOT use no_repeat_ngram_size or repetition_penalty on CJK/Japanese/Korean!
+        # Hiragana/Kanji/Hangul share 2-byte UTF-8 prefixes (0xE3 0x81), so ngram bans corrupt Japanese characters.
         transcribe_kwargs = {
             "language": lang_arg,
             "beam_size": beam,
             "initial_prompt": prompt,
             "condition_on_previous_text": False,
             "without_timestamps": True,
-            "temperature": 0.0,
-            "repetition_penalty": 1.08,
-            "no_repeat_ngram_size": 3,
+            "temperature": (0.0, 0.2) if is_final else 0.0,
         }
+        if not is_cjk_or_asian:
+            transcribe_kwargs["repetition_penalty"] = 1.05
         if is_final:
             transcribe_kwargs["vad_filter"] = True
             transcribe_kwargs["vad_parameters"] = {
-                "min_silence_duration_ms": 280 if is_cjk_or_asian else 220,
-                "speech_pad_ms": 240 if is_cjk_or_asian else 200,
+                "threshold": 0.32,
+                "min_silence_duration_ms": 260 if is_cjk_or_asian else 220,
+                "speech_pad_ms": 260 if is_cjk_or_asian else 200,
             }
         else:
             transcribe_kwargs["vad_filter"] = False
